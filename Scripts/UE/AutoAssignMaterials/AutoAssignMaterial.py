@@ -11,43 +11,50 @@ import unreal
 CONFIG = {
     "roles": {
         "base": {
-            "search_keywords": ["basecolor", "albedo", "base", "color", "diffuse", "bc"],
-            "parameter_aliases": ["BaseColor", "Base", "Albedo", "Color", "Diffuse"],
-        },
-        "normal": {
-            "search_keywords": ["normal", "nrm", "norm", "_n"],
-            "parameter_aliases": ["Normal", "NormalMap", "N"],
+            "search_keywords": [
+                "basecolor", "albedo", "base", "color", "diffuse", "bc", "diff",
+                "_col", "_color_", "_diffuse_", "_base_", "_albedo_"
+            ],
+            "parameter_aliases": ["BaseColor", "Base", "Albedo", "Color", "Diffuse", "DiffuseColor"],
         },
         "orm": {
             "search_keywords": [
-                "orm",
-                "rma",
-                "arm",
-                "mra",
-                "occlusionroughnessmetallic",
-                "occlusion+roughness+metallic",
+                "orm", "rma", "arm", "mra", "occlusionroughnessmetallic", "occlusion+roughness+metallic",
             ],
             "parameter_aliases": ["ORM", "OcclusionRoughnessMetallic", "Occlusion_Roughness_Metallic"],
         },
+        "normal": {
+            "search_keywords": [
+                "normal", "nrm", "norm", "_n", "nor", "normaldx", "nor_dx", 
+                "nrm_dx", "_nor_dx_", "_nor_", "_nrm_", "normals", "_normal_"
+            ],
+            "parameter_aliases": ["Normal", "NormalMap", "N", "normalMap"],
+        },
         "roughness": {
-            "search_keywords": ["roughness", "rough"],
-            "parameter_aliases": ["Roughness"],
+            "search_keywords": ["roughness", "rough", "_rough_", "gls", "gloss", "glossiness", "_rgh_"],
+            "parameter_aliases": ["Roughness", "RoughnessMap", "Rough"],
         },
         "metallic": {
-            "search_keywords": ["metallic", "metal"],
-            "parameter_aliases": ["Metallic"],
+            "search_keywords": ["metallic", "metal", "_mtl_", "metalness", "_metal_", "mtl"],
+            "parameter_aliases": ["Metallic", "MetallicMap", "Metal"],
         },
         "ao": {
-            "search_keywords": ["ao", "occlusion", "ambientocclusion", "ambient_occlusion"],
-            "parameter_aliases": ["AmbientOcclusion", "AO"],
+            "search_keywords": [
+                "ao", "occlusion", "ambientocclusion", "ambient_occlusion",
+                "_ao_", "occ", "_occlusion_", "ambient"
+            ],
+            "parameter_aliases": ["AmbientOcclusion", "AO", "Occlusion", "AmbientOcclusionMap"],
         },
         "emissive": {
             "search_keywords": ["emissive", "emissivecolor", "emi"],
             "parameter_aliases": ["Emissive", "EmissiveColor", "Emissive_Color"],
         },
         "height": {
-            "search_keywords": ["height", "displacement", "disp", "parallax"],
-            "parameter_aliases": ["Height", "Displacement", "Parallax"],
+            "search_keywords": [
+                "height", "displacement", "disp", "parallax", 
+                "_h_", "_height_", "_disp_", "bump", "_bump_", "heightmap"
+            ],
+            "parameter_aliases": ["Height", "Displacement", "Parallax", "HeightMap", "DisplacementMap"],
         },
         "specular": {
             "search_keywords": ["specular", "spec"],
@@ -73,15 +80,35 @@ CONFIG = {
 
 
 def _normalize_tokens(text):
-    tokens = [t for t in re.split(r"[^a-z0-9]+", text.lower()) if t]
+    # First get individual tokens
+    tokens = [t for t in re.split(r"[_\W]+", text.lower()) if t]
+    # Then get combined tokens from underscore splits
+    parts = text.lower().split('_')
+    if len(parts) > 1:
+        # Add last two parts
+        tokens.append(parts[-1])
+        tokens.append(parts[-2])
+        # Add combined parts for multi-part patterns
+        for i in range(len(parts)-1):
+            tokens.append(parts[i] + '_' + parts[i+1])
+    # Add the full lowercase string for exact matching
+    tokens.append(text.lower())
     return set(tokens)
 
 
 def _keyword_matches_tokens(keyword, tokens):
+    # Support multi-token keywords (e.g. 'occlusion+roughness+metallic')
     if "+" in keyword:
-        required = [k for k in re.split(r"[^a-z0-9]+", keyword.lower()) if k and k != "+"]
+        required = [k for k in re.split(r"[_\W]+", keyword.lower()) if k and k != "+"]
         return all(k in tokens for k in required)
-    return keyword.lower() in tokens
+    # Match if keyword is in tokens or is a substring of any token
+    kw = keyword.lower()
+    if kw in tokens:
+        return True
+    for t in tokens:
+        if kw in t:
+            return True
+    return False
 
 
 def _match_roles_for_name(asset_name):
@@ -158,10 +185,19 @@ def _group_parameter_names_by_role(param_names):
         name = str(raw_name)
         tokens = _normalize_tokens(name)
         for role, cfg in CONFIG["roles"].items():
+            matched = False
+            # First try exact matches with parameter aliases
             for alias in cfg.get("parameter_aliases", []):
-                if _keyword_matches_tokens(alias, tokens):
-                    role_to_params[role].append(name)
+                if alias.lower() == name.lower():
+                    role_to_params[role].insert(0, name)  # Prioritize exact matches
+                    matched = True
                     break
+            if not matched:
+                # Then try partial matches
+                for alias in cfg.get("parameter_aliases", []):
+                    if _keyword_matches_tokens(alias, tokens):
+                        role_to_params[role].append(name)
+                        break
     return role_to_params
 
 
@@ -406,12 +442,43 @@ def _assign_with_discovery(mat_instance, role_to_texture):
         if not candidate_params:
             candidate_params = aliases.get(role, [])
 
+        unreal.log(f"Role '{role}': Found candidate parameters: {candidate_params}")
+        unreal.log(f"Role '{role}': Texture candidate: {texture_asset.get_name()}")
+        
         applied = False
         for param_name in candidate_params:
+            # Set compression settings before applying parameter
+            try:
+                if role in ["ao", "roughness", "height", "orm", "metallic", "specular", "fuzz"]:
+                    texture_asset.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_MASKS)
+                    texture_asset.set_editor_property("sRGB", False)
+                elif role == "base":
+                    texture_asset.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_DEFAULT)
+                    texture_asset.set_editor_property("sRGB", True)
+                elif role == "normal":
+                    texture_asset.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_NORMALMAP)
+                    texture_asset.set_editor_property("sRGB", False)
+                else:
+                    texture_asset.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_DEFAULT)
+                unreal.EditorAssetLibrary.save_loaded_asset(texture_asset)
+                unreal.log(f"Set ideal compression for {texture_asset.get_name()} as {role}")
+            except Exception as e:
+                unreal.log_warning(f"Failed to set compression for {texture_asset.get_name()}: {e}")
+
             if _try_set_parameter(mat_instance, param_name, texture_asset):
-                unreal.log(f"✔ Assigned {texture_asset.get_name()} to {param_name}")
+                unreal.log(f"Assigned {texture_asset.get_name()} to {param_name}")
                 applied = True
                 break
+        
+        if not applied:
+            unreal.log_warning(f"Role '{role}': No parameter assigned for texture {texture_asset.get_name()}")
+    
+    # Force mark the material instance as modified
+    try:
+        _force_mark_dirty(mat_instance)
+        unreal.log(f"💾 Marked {mat_instance.get_name()} as modified")
+    except Exception as e:
+        unreal.log_warning(f"✘ Failed to mark {mat_instance.get_name()} as modified: {e}")
 
         if not applied:
             unreal.log_warning(f"✘ Could not find matching parameter for {role}")
